@@ -1,107 +1,174 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useCallback, useEffect, memo } from "react";
 import { Button } from "@/components/ui/button";
-import { Mic, MicOff } from "lucide-react";
+import { Mic, MicOff, Loader2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import type { SpeechRecognition, SpeechRecognitionEvent, SpeechRecognitionErrorEvent } from "@/types/speech-recognition";
 
 interface VoiceInputProps {
   onTranscript: (text: string) => void;
   disabled?: boolean;
 }
 
-const VoiceInput = ({ onTranscript, disabled }: VoiceInputProps) => {
+// Check for browser support
+const getSpeechRecognition = (): SpeechRecognition | null => {
+  if (typeof window === "undefined") return null;
+
+  const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SpeechRecognitionClass) {
+    return new SpeechRecognitionClass();
+  }
+  return null;
+};
+
+const VoiceInput = memo(({ onTranscript, disabled }: VoiceInputProps) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
+  const [isSupported, setIsSupported] = useState(true);
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
   const { toast } = useToast();
 
-  const startRecording = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-      chunksRef.current = [];
+  // Check for speech recognition support on mount
+  useEffect(() => {
+    const recognition = getSpeechRecognition();
+    setIsSupported(recognition !== null);
+    if (recognition) {
+      recognitionRef.current = recognition;
+    }
 
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          chunksRef.current.push(e.data);
+    return () => {
+      // Cleanup on unmount
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // Ignore errors during cleanup
         }
+      }
+    };
+  }, []);
+
+  const startRecording = useCallback(async () => {
+    try {
+      // Request microphone permission first
+      await navigator.mediaDevices.getUserMedia({ audio: true });
+
+      const recognition = getSpeechRecognition();
+      if (!recognition) {
+        toast({
+          title: "Not Supported",
+          description: "Voice input is not supported in your browser. Please try Chrome or Edge.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      recognitionRef.current = recognition;
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = "en-US";
+
+      recognition.onresult = (event: SpeechRecognitionEvent) => {
+        const transcript = event.results[0][0].transcript;
+        onTranscript(transcript);
+        setIsRecording(false);
+        setIsProcessing(false);
+
+        toast({
+          title: "Voice captured",
+          description: `"${transcript.substring(0, 50)}${transcript.length > 50 ? "..." : ""}"`,
+        });
       };
 
-      mediaRecorder.onstop = async () => {
-        const audioBlob = new Blob(chunksRef.current, { type: "audio/webm" });
-        await processAudio(audioBlob);
-        stream.getTracks().forEach((track) => track.stop());
+      recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
+        console.error("Speech recognition error:", event.error);
+
+        let errorMessage = "Could not process voice input";
+        switch (event.error) {
+          case "no-speech":
+            errorMessage = "No speech detected. Please try again.";
+            break;
+          case "audio-capture":
+            errorMessage = "No microphone detected.";
+            break;
+          case "not-allowed":
+            errorMessage = "Microphone access denied. Please allow microphone access.";
+            break;
+          case "network":
+            errorMessage = "Network error. Please check your connection.";
+            break;
+        }
+
+        toast({
+          title: "Voice Input Error",
+          description: errorMessage,
+          variant: "destructive",
+        });
+
+        setIsRecording(false);
+        setIsProcessing(false);
       };
 
-      mediaRecorder.start();
+      recognition.onend = () => {
+        setIsRecording(false);
+      };
+
+      recognition.start();
       setIsRecording(true);
+
+      toast({
+        title: "Listening...",
+        description: "Speak now. Click the button again to stop.",
+      });
     } catch (error) {
       console.error("Error starting recording:", error);
+
+      let errorMessage = "Could not access microphone";
+      if (error instanceof DOMException) {
+        if (error.name === "NotAllowedError") {
+          errorMessage = "Microphone access denied. Please allow microphone access in your browser settings.";
+        } else if (error.name === "NotFoundError") {
+          errorMessage = "No microphone found. Please connect a microphone.";
+        }
+      }
+
       toast({
-        title: "Error",
-        description: "Could not access microphone",
+        title: "Microphone Error",
+        description: errorMessage,
         variant: "destructive",
       });
     }
-  };
+  }, [onTranscript, toast]);
 
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      setIsProcessing(true);
-    }
-  };
-
-  const processAudio = async (audioBlob: Blob) => {
-    try {
-      // Convert to base64
-      const reader = new FileReader();
-      reader.readAsDataURL(audioBlob);
-      reader.onloadend = async () => {
-        const base64Audio = reader.result?.toString().split(",")[1];
-        
-        // Use Web Speech API for transcription (simpler than API calls)
-        const recognition = new (window as any).webkitSpeechRecognition();
-        recognition.continuous = false;
-        recognition.interimResults = false;
-
-        recognition.onresult = (event: any) => {
-          const transcript = event.results[0][0].transcript;
-          onTranscript(transcript);
-          setIsProcessing(false);
-        };
-
-        recognition.onerror = () => {
-          toast({
-            title: "Error",
-            description: "Could not transcribe audio",
-            variant: "destructive",
-          });
-          setIsProcessing(false);
-        };
-
-        // For now, use a simple approach - just notify the user
-        toast({
-          title: "Voice input received",
-          description: "Please type your message instead (full voice transcription coming soon)",
-        });
+  const stopRecording = useCallback(() => {
+    if (recognitionRef.current && isRecording) {
+      try {
+        recognitionRef.current.stop();
+        setIsProcessing(true);
+      } catch {
+        setIsRecording(false);
         setIsProcessing(false);
-      };
-    } catch (error) {
-      console.error("Error processing audio:", error);
-      setIsProcessing(false);
+      }
     }
-  };
+  }, [isRecording]);
 
-  const toggleRecording = () => {
+  const toggleRecording = useCallback(() => {
     if (isRecording) {
       stopRecording();
     } else {
       startRecording();
     }
-  };
+  }, [isRecording, startRecording, stopRecording]);
+
+  // Don't render if not supported
+  if (!isSupported) {
+    return null;
+  }
+
+  const buttonLabel = isRecording
+    ? "Stop recording"
+    : isProcessing
+      ? "Processing voice..."
+      : "Start voice input";
 
   return (
     <Button
@@ -110,10 +177,22 @@ const VoiceInput = ({ onTranscript, disabled }: VoiceInputProps) => {
       variant={isRecording ? "destructive" : "ghost"}
       size="icon"
       className="shrink-0"
+      aria-label={buttonLabel}
+      aria-pressed={isRecording}
+      title={buttonLabel}
     >
-      {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+      {isProcessing ? (
+        <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+      ) : isRecording ? (
+        <MicOff className="w-5 h-5" aria-hidden="true" />
+      ) : (
+        <Mic className="w-5 h-5" aria-hidden="true" />
+      )}
+      <span className="sr-only">{buttonLabel}</span>
     </Button>
   );
-};
+});
+
+VoiceInput.displayName = "VoiceInput";
 
 export default VoiceInput;
